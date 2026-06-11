@@ -1,0 +1,898 @@
+     1→import { createServer } from 'http'
+     2→import { Server, Socket } from 'socket.io'
+     3→
+     4→const httpServer = createServer()
+     5→const io = new Server(httpServer, {
+     6→  path: '/',
+     7→  cors: {
+     8→    origin: '*',
+     9→    methods: ['GET', 'POST'],
+    10→  },
+    11→  pingTimeout: 60000,
+    12→  pingInterval: 25000,
+    13→})
+    14→
+    15→// ============================================================
+    16→// Types
+    17→// ============================================================
+    18→
+    19→interface GameSettings {
+    20→  category: string
+    21→  difficulty: 'EASY' | 'MEDIUM' | 'HARD' | 'MIXED'
+    22→  language: string
+    23→  maxPlayers: number
+    24→  questionCount: number
+    25→  timePerQuestion: number // seconds
+    26→}
+    27→
+    28→interface PlayerState {
+    29→  id: string
+    30→  socketId: string
+    31→  name: string
+    32→  avatar: string
+    33→  score: number
+    34→  streak: number
+    35→  isHost: boolean
+    36→  isConnected: boolean
+    37→}
+    38→
+    39→interface Question {
+    40→  index: number
+    41→  text: string
+    42→  options: string[]
+    43→  correctIndex: number
+    44→  category: string
+    45→  difficulty: 'EASY' | 'MEDIUM' | 'HARD'
+    46→}
+    47→
+    48→interface PlayerAnswer {
+    49→  playerId: string
+    50→  selectedIndex: number
+    51→  responseTime: number // ms
+    52→  isCorrect: boolean
+    53→  pointsEarned: number
+    54→}
+    55→
+    56→interface GameRoom {
+    57→  code: string
+    58→  hostSocketId: string
+    59→  players: Map<string, PlayerState>
+    60→  status: 'WAITING' | 'PLAYING' | 'QUESTION' | 'ANSWER_REVEAL' | 'FINISHED'
+    61→  settings: GameSettings
+    62→  currentQuestionIndex: number
+    63→  questions: Question[]
+    64→  answers: Map<string, PlayerAnswer[]> // questionIndex string -> answers
+    65→  timer: ReturnType<typeof setTimeout> | null
+    66→  timeRemaining: number
+    67→  disconnectTimers: Map<string, ReturnType<typeof setTimeout>>
+    68→}
+    69→
+    70→// ============================================================
+    71→// In-Memory Store
+    72→// ============================================================
+    73→
+    74→const rooms = new Map<string, GameRoom>()
+    75→const socketToRoom = new Map<string, string>() // socketId -> roomCode
+    76→const socketToPlayerId = new Map<string, string>() // socketId -> playerId
+    77→
+    78→// ============================================================
+    79→// Helpers
+    80→// ============================================================
+    81→
+    82→const AVATARS = [
+    83→  '🐶', '🐱', '🐭', '🐹', '🐰', '🦊', '🐻', '🐼', '🐨', '🐯',
+    84→  '🦁', '🐮', '🐷', '🐸', '🐵', '🐔', '🐧', '🐦', '🐤', '🦆',
+    85→  '🦅', '🦉', '🦇', '🐺', '🐗', '🐴', '🦄', '🐝', '🪱', '🐛',
+    86→  '🦋', '🐌', '🐞', '🐜', '🪰', '🪲', '🪳', '🦟', '🦗', '🕷️',
+    87→  '🦂', '🐢', '🐍', '🦎', '🦖', '🦕', '🐙', '🦑', '🦐', '🦞',
+    88→]
+    89→
+    90→function generateRoomCode(): string {
+    91→  const chars = 'ABCDEFGHJKLMNPQRSTUVWXYZ23456789' // no confusing chars like O/0/I/1
+    92→  let code = ''
+    93→  for (let i = 0; i < 6; i++) {
+    94→    code += chars.charAt(Math.floor(Math.random() * chars.length))
+    95→  }
+    96→  return code
+    97→}
+    98→
+    99→function generatePlayerId(): string {
+   100→  return 'p_' + Math.random().toString(36).substring(2, 10)
+   101→}
+   102→
+   103→function getRandomAvatar(): string {
+   104→  return AVATARS[Math.floor(Math.random() * AVATARS.length)]
+   105→}
+   106→
+   107→function getUniqueRoomCode(): string {
+   108→  let code = generateRoomCode()
+   109→  let attempts = 0
+   110→  while (rooms.has(code) && attempts < 100) {
+   111→    code = generateRoomCode()
+   112→    attempts++
+   113→  }
+   114→  return code
+   115→}
+   116→
+   117→// ============================================================
+   118→// Sample Question Generation
+   119→// ============================================================
+   120→
+   121→const SAMPLE_QUESTIONS: Omit<Question, 'index'>[] = [
+   122→  { text: 'What is the capital of France?', options: ['London', 'Berlin', 'Paris', 'Madrid'], correctIndex: 2, category: 'Geography', difficulty: 'EASY' },
+   123→  { text: 'Which planet is known as the Red Planet?', options: ['Venus', 'Mars', 'Jupiter', 'Saturn'], correctIndex: 1, category: 'Science', difficulty: 'EASY' },
+   124→  { text: 'What is the largest ocean on Earth?', options: ['Atlantic', 'Indian', 'Arctic', 'Pacific'], correctIndex: 3, category: 'Geography', difficulty: 'EASY' },
+   125→  { text: 'Who painted the Mona Lisa?', options: ['Van Gogh', 'Picasso', 'Da Vinci', 'Michelangelo'], correctIndex: 2, category: 'Art', difficulty: 'MEDIUM' },
+   126→  { text: 'What is the chemical symbol for gold?', options: ['Go', 'Gd', 'Au', 'Ag'], correctIndex: 2, category: 'Science', difficulty: 'MEDIUM' },
+   127→  { text: 'In which year did World War II end?', options: ['1943', '1944', '1945', '1946'], correctIndex: 2, category: 'History', difficulty: 'MEDIUM' },
+   128→  { text: 'What is the smallest country in the world?', options: ['Monaco', 'Vatican City', 'San Marino', 'Liechtenstein'], correctIndex: 1, category: 'Geography', difficulty: 'MEDIUM' },
+   129→  { text: 'Which element has the atomic number 1?', options: ['Helium', 'Hydrogen', 'Lithium', 'Carbon'], correctIndex: 1, category: 'Science', difficulty: 'EASY' },
+   130→  { text: 'What is the longest river in the world?', options: ['Amazon', 'Nile', 'Mississippi', 'Yangtze'], correctIndex: 1, category: 'Geography', difficulty: 'HARD' },
+   131→  { text: 'Who wrote "Romeo and Juliet"?', options: ['Charles Dickens', 'William Shakespeare', 'Jane Austen', 'Mark Twain'], correctIndex: 1, category: 'Literature', difficulty: 'EASY' },
+   132→  { text: 'What is the speed of light approximately?', options: ['300,000 km/s', '150,000 km/s', '500,000 km/s', '1,000,000 km/s'], correctIndex: 0, category: 'Science', difficulty: 'MEDIUM' },
+   133→  { text: 'Which country has the most population?', options: ['USA', 'India', 'China', 'Indonesia'], correctIndex: 1, category: 'Geography', difficulty: 'MEDIUM' },
+   134→  { text: 'What is the hardest natural substance?', options: ['Gold', 'Iron', 'Diamond', 'Platinum'], correctIndex: 2, category: 'Science', difficulty: 'EASY' },
+   135→  { text: 'Who discovered penicillin?', options: ['Marie Curie', 'Alexander Fleming', 'Louis Pasteur', 'Joseph Lister'], correctIndex: 1, category: 'Science', difficulty: 'HARD' },
+   136→  { text: 'What is the largest mammal?', options: ['Elephant', 'Blue Whale', 'Giraffe', 'Hippopotamus'], correctIndex: 1, category: 'Nature', difficulty: 'EASY' },
+   137→  { text: 'In which continent is Brazil located?', options: ['North America', 'Europe', 'South America', 'Africa'], correctIndex: 2, category: 'Geography', difficulty: 'EASY' },
+   138→  { text: 'What is the boiling point of water at sea level?', options: ['90°C', '100°C', '110°C', '120°C'], correctIndex: 1, category: 'Science', difficulty: 'EASY' },
+   139→  { text: 'Which organ in the human body is the largest?', options: ['Heart', 'Liver', 'Brain', 'Skin'], correctIndex: 3, category: 'Science', difficulty: 'HARD' },
+   140→  { text: 'What year was the first iPhone released?', options: ['2005', '2006', '2007', '2008'], correctIndex: 2, category: 'Technology', difficulty: 'MEDIUM' },
+   141→  { text: 'Which gas do plants absorb from the atmosphere?', options: ['Oxygen', 'Nitrogen', 'Carbon Dioxide', 'Hydrogen'], correctIndex: 2, category: 'Science', difficulty: 'EASY' },
+   142→]
+   143→
+   144→function generateQuestions(count: number, difficulty: string): Question[] {
+   145→  let pool = [...SAMPLE_QUESTIONS]
+   146→
+   147→  // Filter by difficulty if not MIXED
+   148→  if (difficulty !== 'MIXED') {
+   149→    const filtered = pool.filter((q) => q.difficulty === difficulty)
+   150→    if (filtered.length >= count) {
+   151→      pool = filtered
+   152→    }
+   153→    // If not enough questions of that difficulty, fall back to all
+   154→  }
+   155→
+   156→  // Shuffle and pick
+   157→  for (let i = pool.length - 1; i > 0; i--) {
+   158→    const j = Math.floor(Math.random() * (i + 1));
+   159→    [pool[i], pool[j]] = [pool[j], pool[i]]
+   160→  }
+   161→
+   162→  const selected = pool.slice(0, Math.min(count, pool.length))
+   163→
+   164→  // If we need more questions than available, repeat with variations
+   165→  while (selected.length < count) {
+   166→    const extra = { ...pool[selected.length % pool.length] }
+   167→    selected.push(extra)
+   168→  }
+   169→
+   170→  return selected.map((q, i) => ({ ...q, index: i }))
+   171→}
+   172→
+   173→// ============================================================
+   174→// Scoring
+   175→// ============================================================
+   176→
+   177→function calculateScore(isCorrect: boolean, responseTime: number, timePerQuestion: number, streak: number): number {
+   178→  if (!isCorrect) return 0
+   179→
+   180→  const base = 100
+   181→  // Speed bonus: faster = more points, up to 50
+   182→  const timeRatio = 1 - Math.min(responseTime / (timePerQuestion * 1000), 1)
+   183→  const speedBonus = Math.round(timeRatio * 50)
+   184→  // Streak bonus: 10 * streak, capped at streak of 10
+   185→  const streakBonus = Math.min(streak, 10) * 10
+   186→
+   187→  return base + speedBonus + streakBonus
+   188→}
+   189→
+   190→// ============================================================
+   191→// Room State Serialization (for client)
+   192→// ============================================================
+   193→
+   194→interface SerializedPlayer {
+   195→  id: string
+   196→  name: string
+   197→  avatar: string
+   198→  score: number
+   199→  streak: number
+   200→  isHost: boolean
+   201→  isConnected: boolean
+   202→}
+   203→
+   204→interface SerializedRoomState {
+   205→  code: string
+   206→  status: GameRoom['status']
+   207→  settings: GameSettings
+   208→  currentQuestionIndex: number
+   209→  totalQuestions: number
+   210→  players: SerializedPlayer[]
+   211→  timeRemaining: number
+   212→}
+   213→
+   214→function serializeRoomState(room: GameRoom): SerializedRoomState {
+   215→  const players: SerializedPlayer[] = []
+   216→  room.players.forEach((p) => {
+   217→    players.push({
+   218→      id: p.id,
+   219→      name: p.name,
+   220→      avatar: p.avatar,
+   221→      score: p.score,
+   222→      streak: p.streak,
+   223→      isHost: p.isHost,
+   224→      isConnected: p.isConnected,
+   225→    })
+   226→  })
+   227→
+   228→  return {
+   229→    code: room.code,
+   230→    status: room.status,
+   231→    settings: room.settings,
+   232→    currentQuestionIndex: room.currentQuestionIndex,
+   233→    totalQuestions: room.questions.length,
+   234→    players,
+   235→    timeRemaining: room.timeRemaining,
+   236→  }
+   237→}
+   238→
+   239→// ============================================================
+   240→// Timer Management
+   241→// ============================================================
+   242→
+   243→function startQuestionTimer(room: GameRoom) {
+   244→  clearQuestionTimer(room)
+   245→
+   246→  room.timeRemaining = room.settings.timePerQuestion
+   247→  io.to(room.code).emit('timer-sync', { timeRemaining: room.timeRemaining })
+   248→
+   249→  room.timer = setInterval(() => {
+   250→    room.timeRemaining -= 1
+   251→
+   252→    if (room.timeRemaining <= 0) {
+   253→      room.timeRemaining = 0
+   254→      clearQuestionTimer(room)
+   255→      handleQuestionTimeout(room)
+   256→    }
+   257→
+   258→    io.to(room.code).emit('timer-sync', { timeRemaining: room.timeRemaining })
+   259→  }, 1000)
+   260→}
+   261→
+   262→function clearQuestionTimer(room: GameRoom) {
+   263→  if (room.timer) {
+   264→    clearInterval(room.timer)
+   265→    room.timer = null
+   266→  }
+   267→}
+   268→
+   269→// ============================================================
+   270→// Question Flow
+   271→// ============================================================
+   272→
+   273→function handleQuestionTimeout(room: GameRoom) {
+   274→  // Auto-submit for players who haven't answered
+   275→  const currentAnswers = room.answers.get(String(room.currentQuestionIndex)) || []
+   276→
+   277→  room.players.forEach((player) => {
+   278→    if (!player.isConnected) return
+   279→    const hasAnswered = currentAnswers.some((a) => a.playerId === player.id)
+   280→    if (!hasAnswered) {
+   281→      currentAnswers.push({
+   282→        playerId: player.id,
+   283→        selectedIndex: -1, // no answer
+   284→        responseTime: room.settings.timePerQuestion * 1000,
+   285→        isCorrect: false,
+   286→        pointsEarned: 0,
+   287→      })
+   288→    }
+   289→  })
+   290→
+   291→  room.answers.set(String(room.currentQuestionIndex), currentAnswers)
+   292→  revealAnswer(room)
+   293→}
+   294→
+   295→function revealAnswer(room: GameRoom) {
+   296→  room.status = 'ANSWER_REVEAL'
+   297→
+   298→  const question = room.questions[room.currentQuestionIndex]
+   299→  const currentAnswers = room.answers.get(String(room.currentQuestionIndex)) || []
+   300→
+   301→  // Update player scores and streaks
+   302→  currentAnswers.forEach((answer) => {
+   303→    const player = room.players.get(answer.playerId)
+   304→    if (!player) return
+   305→
+   306→    if (answer.isCorrect) {
+   307→      player.streak += 1
+   308→      player.score += answer.pointsEarned
+   309→    } else {
+   310→      player.streak = 0
+   311→    }
+   312→  })
+   313→
+   314→  // Build result for broadcast
+   315→  const resultAnswers = currentAnswers.map((a) => {
+   316→    const player = room.players.get(a.playerId)
+   317→    return {
+   318→      playerId: a.playerId,
+   319→      playerName: player?.name || 'Unknown',
+   320→      playerAvatar: player?.avatar || '❓',
+   321→      selectedIndex: a.selectedIndex,
+   322→      isCorrect: a.isCorrect,
+   323→      pointsEarned: a.pointsEarned,
+   324→      responseTime: a.responseTime,
+   325→    }
+   326→  })
+   327→
+   328→  // Get updated leaderboard
+   329→  const leaderboard = getLeaderboard(room)
+   330→
+   331→  io.to(room.code).emit('question-result', {
+   332→    questionIndex: room.currentQuestionIndex,
+   333→    correctIndex: question.correctIndex,
+   334→    correctOption: question.options[question.correctIndex],
+   335→    answers: resultAnswers,
+   336→    leaderboard,
+   337→  })
+   338→
+   339→  io.to(room.code).emit('score-update', {
+   340→    players: leaderboard,
+   341→  })
+   342→
+   343→  // After 3 seconds, move to next question or end game
+   344→  setTimeout(() => {
+   345→    if (room.status === 'FINISHED') return
+   346→
+   347→    if (room.currentQuestionIndex >= room.questions.length - 1) {
+   348→      endGame(room)
+   349→    } else {
+   350→      sendNextQuestion(room)
+   351→    }
+   352→  }, 3000)
+   353→}
+   354→
+   355→function sendNextQuestion(room: GameRoom) {
+   356→  room.currentQuestionIndex += 1
+   357→  room.status = 'QUESTION'
+   358→
+   359→  const question = room.questions[room.currentQuestionIndex]
+   360→
+   361→  // Send question without revealing correct answer
+   362→  io.to(room.code).emit('next-question', {
+   363→    index: question.index,
+   364→    text: question.text,
+   365→    options: question.options,
+   366→    category: question.category,
+   367→    difficulty: question.difficulty,
+   368→    timePerQuestion: room.settings.timePerQuestion,
+   369→  })
+   370→
+   371→  // Start the countdown timer
+   372→  startQuestionTimer(room)
+   373→}
+   374→
+   375→function endGame(room: GameRoom) {
+   376→  room.status = 'FINISHED'
+   377→  clearQuestionTimer(room)
+   378→
+   379→  const leaderboard = getLeaderboard(room)
+   380→
+   381→  io.to(room.code).emit('game-ended', {
+   382→    leaderboard,
+   383→    roomCode: room.code,
+   384→  })
+   385→}
+   386→
+   387→function getLeaderboard(room: GameRoom) {
+   388→  const players: Array<{
+   389→    id: string
+   390→    name: string
+   391→    avatar: string
+   392→    score: number
+   393→    streak: number
+   394→    isHost: boolean
+   395→    isConnected: boolean
+   396→  }> = []
+   397→
+   398→  room.players.forEach((p) => {
+   399→    players.push({
+   400→      id: p.id,
+   401→      name: p.name,
+   402→      avatar: p.avatar,
+   403→      score: p.score,
+   404→      streak: p.streak,
+   405→      isHost: p.isHost,
+   406→      isConnected: p.isConnected,
+   407→    })
+   408→  })
+   409→
+   410→  // Sort by score descending
+   411→  players.sort((a, b) => b.score - a.score)
+   412→
+   413→  return players
+   414→}
+   415→
+   416→function allConnectedPlayersAnswered(room: GameRoom): boolean {
+   417→  const currentAnswers = room.answers.get(String(room.currentQuestionIndex)) || []
+   418→  const answeredIds = new Set(currentAnswers.map((a) => a.playerId))
+   419→
+   420→  let allAnswered = true
+   421→  room.players.forEach((p) => {
+   422→    if (p.isConnected && !answeredIds.has(p.id)) {
+   423→      allAnswered = false
+   424→    }
+   425→  })
+   426→
+   427→  return allAnswered
+   428→}
+   429→
+   430→// ============================================================
+   431→// Host Transfer
+   432→// ============================================================
+   433→
+   434→function transferHost(room: GameRoom) {
+   435→  // Find first connected non-host player
+   436→  let newHost: PlayerState | null = null
+   437→  room.players.forEach((p) => {
+   438→    if (!p.isHost && p.isConnected && !newHost) {
+   439→      newHost = p
+   440→    }
+   441→  })
+   442→
+   443→  if (newHost) {
+   444→    // Remove old host flag from all players
+   445→    room.players.forEach((p) => {
+   446→      p.isHost = false
+   447→    })
+   448→
+   449→    newHost.isHost = true
+   450→    room.hostSocketId = newHost.socketId
+   451→
+   452→    io.to(room.code).emit('player-joined', {
+   453→      player: {
+   454→        id: newHost.id,
+   455→        name: newHost.name,
+   456→        avatar: newHost.avatar,
+   457→        score: newHost.score,
+   458→        streak: newHost.streak,
+   459→        isHost: true,
+   460→        isConnected: true,
+   461→      },
+   462→      message: `${newHost.name} is now the host`,
+   463→    })
+   464→
+   465→    // Send room state to new host
+   466→    io.to(newHost.socketId).emit('room-state', serializeRoomState(room))
+   467→
+   468→    console.log(`[Room ${room.code}] Host transferred to ${newHost.name}`)
+   469→  }
+   470→}
+   471→
+   472→// ============================================================
+   473→// Socket.IO Connection Handler
+   474→// ============================================================
+   475→
+   476→io.on('connection', (socket: Socket) => {
+   477→  console.log(`[Connect] ${socket.id}`)
+   478→
+   479→  // ----------------------------------------------------------
+   480→  // create-room
+   481→  // ----------------------------------------------------------
+   482→  socket.on('create-room', (data: { settings: GameSettings; playerName: string }) => {
+   483→    const { settings, playerName } = data
+   484→
+   485→    const code = getUniqueRoomCode()
+   486→    const playerId = generatePlayerId()
+   487→    const avatar = getRandomAvatar()
+   488→
+   489→    const player: PlayerState = {
+   490→      id: playerId,
+   491→      socketId: socket.id,
+   492→      name: playerName,
+   493→      avatar,
+   494→      score: 0,
+   495→      streak: 0,
+   496→      isHost: true,
+   497→      isConnected: true,
+   498→    }
+   499→
+   500→    const room: GameRoom = {
+   501→      code,
+   502→      hostSocketId: socket.id,
+   503→      players: new Map(),
+   504→      status: 'WAITING',
+   505→      settings,
+   506→      currentQuestionIndex: -1,
+   507→      questions: [],
+   508→      answers: new Map(),
+   509→      timer: null,
+   510→      timeRemaining: 0,
+   511→      disconnectTimers: new Map(),
+   512→    }
+   513→
+   514→    room.players.set(playerId, player)
+   515→    rooms.set(code, room)
+   516→    socketToRoom.set(socket.id, code)
+   517→    socketToPlayerId.set(socket.id, playerId)
+   518→    socket.join(code)
+   519→
+   520→    // Generate questions upfront
+   521→    room.questions = generateQuestions(settings.questionCount, settings.difficulty)
+   522→
+   523→    socket.emit('create-room', {
+   524→      code,
+   525→      playerId,
+   526→      avatar,
+   527→      state: serializeRoomState(room),
+   528→    })
+   529→
+   530→    console.log(`[Room ${code}] Created by ${playerName}, settings: ${JSON.stringify(settings)}`)
+   531→  })
+   532→
+   533→  // ----------------------------------------------------------
+   534→  // join-room
+   535→  // ----------------------------------------------------------
+   536→  socket.on('join-room', (data: { code: string; playerName: string }) => {
+   537→    const { code, playerName } = data
+   538→    const room = rooms.get(code.toUpperCase())
+   539→
+   540→    if (!room) {
+   541→      socket.emit('error', { message: 'Room not found', code: 'ROOM_NOT_FOUND' })
+   542→      return
+   543→    }
+   544→
+   545→    if (room.status !== 'WAITING') {
+   546→      socket.emit('error', { message: 'Game already in progress', code: 'GAME_IN_PROGRESS' })
+   547→      return
+   548→    }
+   549→
+   550→    const connectedCount = Array.from(room.players.values()).filter((p) => p.isConnected).length
+   551→    if (connectedCount >= room.settings.maxPlayers) {
+   552→      socket.emit('error', { message: 'Room is full', code: 'ROOM_FULL' })
+   553→      return
+   554→    }
+   555→
+   556→    // Check for duplicate name
+   557→    const nameExists = Array.from(room.players.values()).some(
+   558→      (p) => p.name.toLowerCase() === playerName.toLowerCase() && p.isConnected
+   559→    )
+   560→    if (nameExists) {
+   561→      socket.emit('error', { message: 'Name already taken in this room', code: 'NAME_TAKEN' })
+   562→      return
+   563→    }
+   564→
+   565→    const playerId = generatePlayerId()
+   566→    const avatar = getRandomAvatar()
+   567→
+   568→    const player: PlayerState = {
+   569→      id: playerId,
+   570→      socketId: socket.id,
+   571→      name: playerName,
+   572→      avatar,
+   573→      score: 0,
+   574→      streak: 0,
+   575→      isHost: false,
+   576→      isConnected: true,
+   577→    }
+   578→
+   579→    room.players.set(playerId, player)
+   580→    socketToRoom.set(socket.id, code.toUpperCase())
+   581→    socketToPlayerId.set(socket.id, playerId)
+   582→    socket.join(code.toUpperCase())
+   583→
+   584→    // Clear disconnect timer if rejoining
+   585→    const disconnectTimer = room.disconnectTimers.get(playerId)
+   586→    if (disconnectTimer) {
+   587→      clearTimeout(disconnectTimer)
+   588→      room.disconnectTimers.delete(playerId)
+   589→    }
+   590→
+   591→    socket.emit('join-room', {
+   592→      playerId,
+   593→      avatar,
+   594→      state: serializeRoomState(room),
+   595→    })
+   596→
+   597→    socket.to(code.toUpperCase()).emit('player-joined', {
+   598→      player: {
+   599→        id: player.id,
+   600→        name: player.name,
+   601→        avatar: player.avatar,
+   602→        score: player.score,
+   603→        streak: player.streak,
+   604→        isHost: player.isHost,
+   605→        isConnected: true,
+   606→      },
+   607→      message: `${playerName} joined the room`,
+   608→    })
+   609→
+   610→    console.log(`[Room ${code.toUpperCase()}] ${playerName} joined`)
+   611→  })
+   612→
+   613→  // ----------------------------------------------------------
+   614→  // leave-room
+   615→  // ----------------------------------------------------------
+   616→  socket.on('leave-room', () => {
+   617→    const roomCode = socketToRoom.get(socket.id)
+   618→    const playerId = socketToPlayerId.get(socket.id)
+   619→
+   620→    if (!roomCode || !playerId) return
+   621→
+   622→    const room = rooms.get(roomCode)
+   623→    if (!room) return
+   624→
+   625→    const player = room.players.get(playerId)
+   626→    if (!player) return
+   627→
+   628→    // Remove player
+   629→    room.players.delete(playerId)
+   630→    socket.leave(roomCode)
+   631→    socketToRoom.delete(socket.id)
+   632→    socketToPlayerId.delete(socket.id)
+   633→
+   634→    // Clear disconnect timer
+   635→    const dt = room.disconnectTimers.get(playerId)
+   636→    if (dt) {
+   637→      clearTimeout(dt)
+   638→      room.disconnectTimers.delete(playerId)
+   639→    }
+   640→
+   641→    socket.to(roomCode).emit('player-left', {
+   642→      player: {
+   643→        id: player.id,
+   644→        name: player.name,
+   645→        avatar: player.avatar,
+   646→        score: player.score,
+   647→        streak: player.streak,
+   648→        isHost: player.isHost,
+   649→        isConnected: false,
+   650→      },
+   651→      message: `${player.name} left the room`,
+   652→    })
+   653→
+   654→    // If host left, transfer
+   655→    if (player.isHost) {
+   656→      transferHost(room)
+   657→    }
+   658→
+   659→    // If room is empty, clean up
+   660→    if (room.players.size === 0) {
+   661→      clearQuestionTimer(room)
+   662→      rooms.delete(roomCode)
+   663→      console.log(`[Room ${roomCode}] Deleted (empty)`)
+   664→    }
+   665→
+   666→    console.log(`[Room ${roomCode}] ${player.name} left`)
+   667→  })
+   668→
+   669→  // ----------------------------------------------------------
+   670→  // room-state
+   671→  // ----------------------------------------------------------
+   672→  socket.on('room-state', () => {
+   673→    const roomCode = socketToRoom.get(socket.id)
+   674→    if (!roomCode) return
+   675→
+   676→    const room = rooms.get(roomCode)
+   677→    if (!room) return
+   678→
+   679→    socket.emit('room-state', serializeRoomState(room))
+   680→  })
+   681→
+   682→  // ----------------------------------------------------------
+   683→  // start-game
+   684→  // ----------------------------------------------------------
+   685→  socket.on('start-game', () => {
+   686→    const roomCode = socketToRoom.get(socket.id)
+   687→    const playerId = socketToPlayerId.get(socket.id)
+   688→
+   689→    if (!roomCode || !playerId) return
+   690→
+   691→    const room = rooms.get(roomCode)
+   692→    if (!room) return
+   693→
+   694→    const player = room.players.get(playerId)
+   695→    if (!player || !player.isHost) {
+   696→      socket.emit('error', { message: 'Only the host can start the game', code: 'NOT_HOST' })
+   697→      return
+   698→    }
+   699→
+   700→    if (room.status !== 'WAITING') {
+   701→      socket.emit('error', { message: 'Game already started', code: 'GAME_STARTED' })
+   702→      return
+   703→    }
+   704→
+   705→    const connectedPlayers = Array.from(room.players.values()).filter((p) => p.isConnected)
+   706→    if (connectedPlayers.length < 1) {
+   707→      socket.emit('error', { message: 'Need at least 1 player to start', code: 'NOT_ENOUGH_PLAYERS' })
+   708→      return
+   709→    }
+   710→
+   711→    room.status = 'PLAYING'
+   712→    room.currentQuestionIndex = -1
+   713→
+   714→    // Reset all scores
+   715→    room.players.forEach((p) => {
+   716→      p.score = 0
+   717→      p.streak = 0
+   718→    })
+   719→
+   720→    io.to(roomCode).emit('start-game', {
+   721→      state: serializeRoomState(room),
+   722→    })
+   723→
+   724→    // Send first question
+   725→    sendNextQuestion(room)
+   726→
+   727→    console.log(`[Room ${roomCode}] Game started with ${connectedPlayers.length} players`)
+   728→  })
+   729→
+   730→  // ----------------------------------------------------------
+   731→  // submit-answer
+   732→  // ----------------------------------------------------------
+   733→  socket.on('submit-answer', (data: { selectedIndex: number; responseTime: number }) => {
+   734→    const { selectedIndex, responseTime } = data
+   735→    const roomCode = socketToRoom.get(socket.id)
+   736→    const playerId = socketToPlayerId.get(socket.id)
+   737→
+   738→    if (!roomCode || !playerId) return
+   739→
+   740→    const room = rooms.get(roomCode)
+   741→    if (!room) return
+   742→
+   743→    if (room.status !== 'QUESTION') {
+   744→      socket.emit('error', { message: 'Not in question phase', code: 'NOT_QUESTION_PHASE' })
+   745→      return
+   746→    }
+   747→
+   748→    const player = room.players.get(playerId)
+   749→    if (!player || !player.isConnected) return
+   750→
+   751→    // Check if already answered
+   752→    const currentAnswers = room.answers.get(String(room.currentQuestionIndex)) || []
+   753→    if (currentAnswers.some((a) => a.playerId === playerId)) {
+   754→      return // Already answered
+   755→    }
+   756→
+   757→    const question = room.questions[room.currentQuestionIndex]
+   758→    const isCorrect = selectedIndex === question.correctIndex
+   759→    const pointsEarned = calculateScore(isCorrect, responseTime, room.settings.timePerQuestion, player.streak + (isCorrect ? 1 : 0))
+   760→
+   761→    const answer: PlayerAnswer = {
+   762→      playerId,
+   763→      selectedIndex,
+   764→      responseTime,
+   765→      isCorrect,
+   766→      pointsEarned,
+   767→    }
+   768→
+   769→    currentAnswers.push(answer)
+   770→    room.answers.set(String(room.currentQuestionIndex), currentAnswers)
+   771→
+   772→    // Acknowledge to the player
+   773→    socket.emit('answer-received', {
+   774→      questionIndex: room.currentQuestionIndex,
+   775→      selectedIndex,
+   776→      isCorrect,
+   777→      pointsEarned,
+   778→    })
+   779→
+   780→    // Check if all connected players have answered
+   781→    if (allConnectedPlayersAnswered(room)) {
+   782→      clearQuestionTimer(room)
+   783→      revealAnswer(room)
+   784→    }
+   785→  })
+   786→
+   787→  // ----------------------------------------------------------
+   788→  // Disconnect
+   789→  // ----------------------------------------------------------
+   790→  socket.on('disconnect', (reason) => {
+   791→    const roomCode = socketToRoom.get(socket.id)
+   792→    const playerId = socketToPlayerId.get(socket.id)
+   793→
+   794→    console.log(`[Disconnect] ${socket.id} (${reason})`)
+   795→
+   796→    if (!roomCode || !playerId) return
+   797→
+   798→    const room = rooms.get(roomCode)
+   799→    if (!room) return
+   800→
+   801→    const player = room.players.get(playerId)
+   802→    if (!player) return
+   803→
+   804→    // Mark as disconnected
+   805→    player.isConnected = false
+   806→    player.socketId = ''
+   807→
+   808→    socketToRoom.delete(socket.id)
+   809→    socketToPlayerId.delete(socket.id)
+   810→
+   811→    // Notify room
+   812→    io.to(roomCode).emit('player-left', {
+   813→      player: {
+   814→        id: player.id,
+   815→        name: player.name,
+   816→        avatar: player.avatar,
+   817→        score: player.score,
+   818→        streak: player.streak,
+   819→        isHost: player.isHost,
+   820→        isConnected: false,
+   821→      },
+   822→      message: `${player.name} disconnected`,
+   823→    })
+   824→
+   825→    // If host disconnected, transfer
+   826→    if (player.isHost) {
+   827→      transferHost(room)
+   828→    }
+   829→
+   830→    // Set a 60s timer to remove the player completely
+   831→    const disconnectTimer = setTimeout(() => {
+   832→      const p = room.players.get(playerId)
+   833→      if (p && !p.isConnected) {
+   834→        room.players.delete(playerId)
+   835→        room.disconnectTimers.delete(playerId)
+   836→
+   837→        // If room is empty, clean up
+   838→        if (room.players.size === 0) {
+   839→          clearQuestionTimer(room)
+   840→          rooms.delete(roomCode)
+   841→          console.log(`[Room ${roomCode}] Deleted (empty after disconnect timeout)`)
+   842→        }
+   843→      }
+   844→    }, 60000)
+   845→
+   846→    room.disconnectTimers.set(playerId, disconnectTimer)
+   847→
+   848→    console.log(`[Room ${roomCode}] ${player.name} disconnected (60s removal timer started)`)
+   849→  })
+   850→
+   851→  // ----------------------------------------------------------
+   852→  // Error handler
+   853→  // ----------------------------------------------------------
+   854→  socket.on('error', (error) => {
+   855→    console.error(`[Socket Error] ${socket.id}:`, error)
+   856→  })
+   857→})
+   858→
+   859→// ============================================================
+   860→// Start Server
+   861→// ============================================================
+   862→
+   863→const PORT = 3003
+   864→httpServer.listen(PORT, () => {
+   865→  console.log(`[Quiz Service] Socket.io server running on port ${PORT}`)
+   866→  console.log(`[Quiz Service] Path: /`)
+   867→  console.log(`[Quiz Service] CORS: *`)
+   868→})
+   869→
+   870→// ============================================================
+   871→// Graceful Shutdown
+   872→// ============================================================
+   873→
+   874→process.on('SIGTERM', () => {
+   875→  console.log('[Quiz Service] Received SIGTERM, shutting down...')
+   876→  // Clear all timers
+   877→  rooms.forEach((room) => {
+   878→    clearQuestionTimer(room)
+   879→    room.disconnectTimers.forEach((timer) => clearTimeout(timer))
+   880→  })
+   881→  httpServer.close(() => {
+   882→    console.log('[Quiz Service] Server closed')
+   883→    process.exit(0)
+   884→  })
+   885→})
+   886→
+   887→process.on('SIGINT', () => {
+   888→  console.log('[Quiz Service] Received SIGINT, shutting down...')
+   889→  rooms.forEach((room) => {
+   890→    clearQuestionTimer(room)
+   891→    room.disconnectTimers.forEach((timer) => clearTimeout(timer))
+   892→  })
+   893→  httpServer.close(() => {
+   894→    console.log('[Quiz Service] Server closed')
+   895→    process.exit(0)
+   896→  })
+   897→})
+   898→
